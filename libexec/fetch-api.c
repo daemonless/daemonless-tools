@@ -44,7 +44,7 @@
 #define SECRET_PATH  "/run/secrets/github_token"
 #define CA_SYSTEM    "/etc/ssl/cert.pem"
 #define CA_FALLBACK  "/usr/local/share/certs/ca-root-nss.crt"
-#define USER_AGENT   "daemonless-fetch/0.1"
+#define USER_AGENT   "daemonless-fetch/0.1.1"
 #define MAX_HDR      32768
 #define MAX_HOPS     5
 #define EX_TEMPFAIL  75
@@ -132,11 +132,13 @@ dial_tcp(const char *host)
 {
 	struct addrinfo hints, *res = NULL, *ai;
 	struct timeval tv;
-	int fd = -1, err;
+	char last_ip[NI_MAXHOST] = "?";
+	int fd = -1, err, last_errno = 0;
 
 	memset(&hints, 0, sizeof(hints));
 	hints.ai_family = AF_UNSPEC;
 	hints.ai_socktype = SOCK_STREAM;
+	hints.ai_flags = AI_ADDRCONFIG;
 
 	err = getaddrinfo(host, "443", &hints, &res);
 	if (err != 0) {
@@ -149,20 +151,32 @@ dial_tcp(const char *host)
 	tv.tv_usec = 0;
 
 	for (ai = res; ai != NULL; ai = ai->ai_next) {
+		if (getnameinfo(ai->ai_addr, ai->ai_addrlen,
+		    last_ip, sizeof(last_ip), NULL, 0, NI_NUMERICHOST) != 0)
+			snprintf(last_ip, sizeof(last_ip), "?");
+
 		fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-		if (fd < 0)
+		if (fd < 0) {
+			last_errno = errno;
 			continue;
+		}
 		(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 		(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 		if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0)
 			break;
+		last_errno = errno;
 		close(fd);
 		fd = -1;
 	}
 	freeaddrinfo(res);
 
-	if (fd < 0)
-		die(EX_TEMPFAIL, "TCP connect to api.github.com:443 failed");
+	if (fd < 0) {
+		fprintf(stderr,
+		    "daemonless fetch: TCP connect to %s:443 (%s) failed: %s\n",
+		    host, last_ip,
+		    last_errno != 0 ? strerror(last_errno) : "no addresses");
+		exit(EX_TEMPFAIL);
+	}
 	return (fd);
 }
 
