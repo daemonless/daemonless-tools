@@ -1,0 +1,72 @@
+#!/bin/sh
+# daemonless cli: install user-dropping CLI wrapper symlinks.
+#
+# Images opt in through x-daemonless.cli; dbuild emits:
+#   RUN daemonless-cli --install <name>...
+# (or: RUN daemonless cli --install <name>...)
+#
+# Each <name> becomes a symlink in /usr/local/daemonless/bin pointing to
+# /usr/local/libexec/daemonless/cli-exec. Legacy symlinks that still point
+# to /usr/local/bin/daemonless-cli are forwarded transparently to cli-exec.
+set -eu
+
+SELF_DIR=$(CDPATH='' cd -- "${0%/*}" && pwd)
+CLI_EXEC="${DAEMONLESS_LIBEXEC:-/usr/local/libexec/daemonless}/cli-exec"
+[ -x "$CLI_EXEC" ] || CLI_EXEC="${SELF_DIR}/cli-exec"
+WRAPPER_DIR="${DAEMONLESS_CLI_DIR:-/usr/local/daemonless/bin}"
+
+die() {
+    echo "daemonless cli: $*" >&2
+    exit 1
+}
+
+real_path() {
+    _out=""
+    _ifs=$IFS
+    IFS=:
+    for _d in $PATH; do
+        [ "$_d" = "$WRAPPER_DIR" ] && continue
+        _out=${_out:+$_out:}$_d
+    done
+    IFS=$_ifs
+    echo "$_out"
+}
+
+install_links() {
+    [ $# -gt 0 ] || die "--install needs at least one CLI name"
+    mkdir -p "$WRAPPER_DIR" || exit 1
+    PATH=$(real_path)
+    export PATH
+    for _name in "$@"; do
+        case "$_name" in
+            */*|daemonless|daemonless-cli|cli-exec|'')
+                die "not a valid CLI name: ${_name}"
+                ;;
+        esac
+        command -v "$_name" >/dev/null 2>&1 || die "${_name}: not found on PATH"
+        if [ "$WRAPPER_DIR" = "/usr/local/daemonless/bin" ]; then
+            ln -sf ../../libexec/daemonless/cli-exec "${WRAPPER_DIR}/${_name}"
+        else
+            ln -sf "${CLI_EXEC}" "${WRAPPER_DIR}/${_name}"
+        fi
+    done
+}
+
+# Backwards-compat: if invoked via a legacy symlink in WRAPPER_DIR pointing at
+# /usr/local/bin/daemonless-cli, forward to cli-exec with its invoked name.
+if [ "${0%/*}" = "$WRAPPER_DIR" ]; then
+    DAEMONLESS_CLI_NAME="${0##*/}" exec "${CLI_EXEC}" "$@"
+fi
+
+case "${1:-}" in
+    --install)
+        shift
+        install_links "$@"
+        ;;
+    -h|--help)
+        echo "usage: daemonless cli --install <name>..."
+        ;;
+    *)
+        die "usage: daemonless cli --install <name>..."
+        ;;
+esac

@@ -1,0 +1,39 @@
+#!/bin/sh
+# cli-exec: run a wrapped app CLI as the app user (bsd, i.e. PUID/PGID).
+#
+# Invoked via a symlink in /usr/local/daemonless/bin/<name>. Drops its own
+# wrapper directory from PATH, locates the real binary, and executes it as bsd
+# via dsu when running as root (podman exec), or directly when non-root.
+set -eu
+
+WRAPPER_DIR="${DAEMONLESS_CLI_DIR:-/usr/local/daemonless/bin}"
+name="${DAEMONLESS_CLI_NAME:-${0##*/}}"
+unset DAEMONLESS_CLI_NAME
+
+real_path() {
+    _out=""
+    _ifs=$IFS
+    IFS=:
+    for _d in $PATH; do
+        [ "$_d" = "$WRAPPER_DIR" ] && continue
+        _out=${_out:+$_out:}$_d
+    done
+    IFS=$_ifs
+    echo "$_out"
+}
+
+PATH=$(real_path)
+export PATH
+
+real=$(command -v "$name" 2>/dev/null) || {
+    echo "${name}: not found" >&2
+    exit 127
+}
+
+if [ "$(id -u)" -eq 0 ]; then
+    # dsu sets only uid/gid; HOME would stay /root.
+    HOME=$(getent passwd bsd | cut -d: -f6)
+    export HOME="${HOME:-/config}" USER=bsd LOGNAME=bsd
+    exec dsu bsd "$real" "$@"
+fi
+exec "$real" "$@"

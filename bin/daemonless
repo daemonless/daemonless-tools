@@ -1,0 +1,36 @@
+#!/bin/sh
+# daemonless: container runtime and build helper dispatcher.
+set -eu
+
+LIBEXEC="${DAEMONLESS_LIBEXEC:-/usr/local/libexec/daemonless}"
+
+usage() {
+    cat <<'EOF'
+usage: daemonless <command> [args...]
+
+Commands:
+  banner       Print container startup banner
+  cli          Install user-dropping CLI wrappers (--install <name>...)
+  fetch        Authenticated GitHub API fetch (delegates other URLs to fetch)
+  healthz      Probe HEALTHCHECK_URL
+  ports-build  Build one or more FreeBSD ports on demand
+  usermod      Configure bsd PUID/PGID, VIDEO_GID, and /config ownership
+EOF
+}
+
+cmd="${1:-}"
+case "$cmd" in
+    ''|-h|--help|help)
+        usage
+        exit 0
+        ;;
+    banner|cli|fetch|healthz|ports-build|usermod)
+        shift
+        exec "${LIBEXEC}/${cmd}" "$@"
+        ;;
+    *)
+        echo "daemonless: unknown command: ${cmd}" >&2
+        usage >&2
+        exit 64
+        ;;
+esac

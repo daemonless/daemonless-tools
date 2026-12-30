@@ -1,0 +1,11 @@
+bin/daemonless
+bin/daemonless-cli
+bin/ports-build
+libexec/daemonless/banner
+libexec/daemonless/cli
+libexec/daemonless/cli-exec
+libexec/daemonless/fetch
+libexec/daemonless/fetch-api
+libexec/daemonless/healthz
+libexec/daemonless/ports-build
+libexec/daemonless/usermod

@@ -1,0 +1,118 @@
+#!/bin/sh
+# daemonless fetch [--jq <expr>] [-q] [-o <file>] <url>
+#
+# Authenticated GitHub API fetch (uses fetch-api with /run/secrets/github_token
+# or GITHUB_TOKEN; delegates all non-API URLs and cross-host redirects to
+# /usr/bin/fetch without leaking credentials).
+set -eu
+
+SELF_DIR=$(CDPATH='' cd -- "${0%/*}" && pwd)
+FETCH_API="${SELF_DIR}/fetch-api"
+
+usage() {
+    cat <<'EOF'
+usage: daemonless fetch [--jq <expr>] [-q] [-o <file>] <url>
+EOF
+}
+
+jq_expr=""
+out_path=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        -q)
+            shift
+            ;;
+        -o)
+            [ $# -ge 2 ] || { echo "daemonless fetch: -o requires an argument" >&2; exit 64; }
+            out_path="$2"
+            shift 2
+            ;;
+        -o*)
+            out_path="${1#-o}"
+            shift
+            ;;
+        --jq)
+            [ $# -ge 2 ] || { echo "daemonless fetch: --jq requires an argument" >&2; exit 64; }
+            jq_expr="$2"
+            shift 2
+            ;;
+        --jq=*)
+            jq_expr="${1#--jq=}"
+            shift
+            ;;
+        --)
+            shift
+            break
+            ;;
+        -*)
+            echo "daemonless fetch: unknown option: $1" >&2
+            usage >&2
+            exit 64
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [ $# -ne 1 ]; then
+    usage >&2
+    exit 64
+fi
+url="$1"
+
+run_with_retry() {
+    _dest="$1"
+    _attempt=1
+    while :; do
+        _rc=0
+        if [ -n "$_dest" ]; then
+            "${FETCH_API}" -o "$_dest" "$url" || _rc=$?
+        else
+            "${FETCH_API}" "$url" || _rc=$?
+        fi
+        if [ "$_rc" -eq 0 ]; then
+            return 0
+        fi
+        # Only retry EX_TEMPFAIL (75): transient connect/timeout/429/5xx.
+        if [ "$_rc" -ne 75 ] || [ "$_attempt" -ge 3 ]; then
+            return "$_rc"
+        fi
+        _delay=$((_attempt * 2))
+        echo "daemonless fetch: transient error (attempt ${_attempt}/3), retrying in ${_delay}s..." >&2
+        sleep "$_delay"
+        _attempt=$((_attempt + 1))
+    done
+}
+
+if [ -z "$jq_expr" ]; then
+    run_with_retry "$out_path"
+    exit $?
+fi
+
+command -v jq >/dev/null 2>&1 || {
+    echo "daemonless fetch: --jq requested but jq is not installed" >&2
+    exit 1
+}
+
+tmp=$(mktemp "${TMPDIR:-/tmp}/daemonless-fetch.XXXXXX")
+trap 'rm -f "$tmp"' EXIT
+
+run_with_retry "$tmp"
+
+val=$(jq -r "$jq_expr" < "$tmp")
+if [ -z "$val" ] || [ "$val" = "null" ]; then
+    echo "daemonless fetch: jq filter '${jq_expr}' returned empty/null for ${url}" >&2
+    exit 1
+fi
+
+if [ -n "$out_path" ] && [ "$out_path" != "-" ]; then
+    printf '%s\n' "$val" > "$out_path"
+else
+    printf '%s\n' "$val"
+fi

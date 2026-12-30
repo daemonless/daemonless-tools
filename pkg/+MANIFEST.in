@@ -1,0 +1,11 @@
+name: "daemonless-tools"
+origin: "daemonless/daemonless-tools"
+version: "%%VERSION%%"
+comment: "Container runtime and build helpers for daemonless FreeBSD OCI images"
+maintainer: "daemonless@daemonless.io"
+www: "https://github.com/daemonless/daemonless-tools"
+abi: "%%ABI%%"
+arch: "%%ALTABI%%"
+prefix: "/usr/local"
+desc: "Shared container runtime and build helpers installed into daemonless FreeBSD OCI base images: authenticated GitHub API fetch, CLI user-drop wrappers, startup banner, healthcheck probe, usermod, and on-demand ports-build."
+licenses: ["BSD2CLAUSE"]
