@@ -97,12 +97,35 @@ DAEMONLESS_GITHUB_TOKEN_FILE="${TMP}/bad_token2" \
     "$DAEMONLESS" fetch https://api.github.com/rate_limit >/dev/null 2>&1 || rc=$?
 [ "$rc" -eq 1 ] && ok "fetch rejects LF in github_token" || fail "LF token rc=$rc"
 
+# 5b. fetch-api C unit tests (header parsing + HTTP/1.1 chunked decoding)
+cc -O2 -Wall -Wextra -Werror -o "${TMP}/test-fetch-api" "${ROOT}/tests/test-fetch-api.c" -lssl -lcrypto
+if "${TMP}/test-fetch-api"; then
+    ok "fetch-api C unit tests (hdr_val + decode_chunked)"
+else
+    fail "fetch-api C unit tests failed"
+fi
+
 # 6. Live GitHub API checks (skip if offline)
 if [ "${SKIP_NETWORK:-0}" != "1" ]; then
     # Unauthenticated rate_limit -> limit 60
     lim=$(DAEMONLESS_GITHUB_TOKEN_FILE="${TMP}/nonexistent" env -u GITHUB_TOKEN \
         "$DAEMONLESS" fetch --jq '.resources.core.limit' https://api.github.com/rate_limit)
     [ "$lim" = "60" ] && ok "fetch unauthenticated api.github.com/rate_limit -> 60" || fail "unauth limit=$lim"
+
+    # Large cache-busted release JSON (triggers GitHub HTTP/1.1 chunked edge path)
+    cb_ok=1
+    cb_ts=$(date +%s)
+    for cb_i in 1 2 3 4 5; do
+        cb_tag=$(DAEMONLESS_GITHUB_TOKEN_FILE="${TMP}/nonexistent" env -u GITHUB_TOKEN \
+            "$DAEMONLESS" fetch --jq '.tag_name' \
+            "https://api.github.com/repos/grimmory-tools/grimmory/releases/latest?cb=${cb_ts}_${cb_i}" 2>&1) || {
+            cb_ok=0
+            break
+        }
+        [ -n "$cb_tag" ] || { cb_ok=0; break; }
+    done
+    [ "$cb_ok" -eq 1 ] && ok "fetch 5x cache-busted large GitHub release JSON via HTTP/1.1 chunked" \
+        || fail "cache-busted large release JSON failed: ${cb_tag:-empty}"
 
     # Authenticated rate_limit -> limit 5000 (if gh auth token or GITHUB_TOKEN available)
     tok="${GITHUB_TOKEN:-}"

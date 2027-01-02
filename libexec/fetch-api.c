@@ -44,12 +44,12 @@
 #define SECRET_PATH  "/run/secrets/github_token"
 #define CA_SYSTEM    "/etc/ssl/cert.pem"
 #define CA_FALLBACK  "/usr/local/share/certs/ca-root-nss.crt"
-#define USER_AGENT   "daemonless-fetch/0.1.1"
+#define USER_AGENT   "daemonless-fetch/0.1.2"
 #define MAX_HDR      32768
 #define MAX_HOPS     5
 #define EX_TEMPFAIL  75
 
-static void
+static void __attribute__((noreturn))
 die(int code, const char *msg)
 {
 	fprintf(stderr, "daemonless fetch: %s\n", msg);
@@ -184,7 +184,11 @@ static int
 hdr_val(const char *hdrs, const char *name, char *out, size_t cap)
 {
 	size_t nlen = strlen(name);
-	const char *p = hdrs;
+	const char *p = strstr(hdrs, "\r\n");
+
+	if (p == NULL)
+		return (0);
+	p += 2;
 
 	while (*p != '\0') {
 		const char *eol = strstr(p, "\r\n");
@@ -231,6 +235,179 @@ extract_api_path(const char *url, char *path, size_t cap)
 	return (1);
 }
 
+struct ssl_reader {
+	SSL *ssl;
+	const char *init;
+	size_t init_len;
+	size_t init_pos;
+	char buf[16384];
+	size_t buf_len;
+	size_t buf_pos;
+	int eof;
+	int err;
+};
+
+static int
+sr_refill(struct ssl_reader *r)
+{
+	if (r->eof || r->err)
+		return (0);
+	if (r->ssl == NULL) {
+		r->eof = 1;
+		return (0);
+	}
+	for (;;) {
+		errno = 0;
+		int n = SSL_read(r->ssl, r->buf, (int)sizeof(r->buf));
+		if (n > 0) {
+			r->buf_pos = 0;
+			r->buf_len = (size_t)n;
+			return (1);
+		}
+		int se = SSL_get_error(r->ssl, n);
+		if (se == SSL_ERROR_WANT_READ || se == SSL_ERROR_WANT_WRITE)
+			continue;
+		if (se == SSL_ERROR_SYSCALL && errno == EINTR)
+			continue;
+		if (se == SSL_ERROR_ZERO_RETURN)
+			r->eof = 1;
+		else
+			r->err = 1;
+		return (0);
+	}
+}
+
+static int
+sr_getc(struct ssl_reader *r)
+{
+	if (r->init_pos < r->init_len)
+		return ((unsigned char)r->init[r->init_pos++]);
+	if (r->buf_pos < r->buf_len)
+		return ((unsigned char)r->buf[r->buf_pos++]);
+	if (!sr_refill(r))
+		return (-1);
+	return ((unsigned char)r->buf[r->buf_pos++]);
+}
+
+static size_t
+sr_read(struct ssl_reader *r, char *dst, size_t max)
+{
+	if (max == 0)
+		return (0);
+	if (r->init_pos < r->init_len) {
+		size_t avail = r->init_len - r->init_pos;
+		size_t take = avail < max ? avail : max;
+		memcpy(dst, r->init + r->init_pos, take);
+		r->init_pos += take;
+		return (take);
+	}
+	if (r->buf_pos < r->buf_len) {
+		size_t avail = r->buf_len - r->buf_pos;
+		size_t take = avail < max ? avail : max;
+		memcpy(dst, r->buf + r->buf_pos, take);
+		r->buf_pos += take;
+		return (take);
+	}
+	if (!sr_refill(r))
+		return (0);
+	size_t avail = r->buf_len - r->buf_pos;
+	size_t take = avail < max ? avail : max;
+	memcpy(dst, r->buf + r->buf_pos, take);
+	r->buf_pos += take;
+	return (take);
+}
+
+static int
+sr_readline(struct ssl_reader *r, char *line, size_t cap)
+{
+	size_t len = 0;
+
+	for (;;) {
+		int c = sr_getc(r);
+		if (c < 0 || c == '\0')
+			return (0);
+		if (c == '\r') {
+			int lf = sr_getc(r);
+			if (lf != '\n')
+				return (0);
+			line[len] = '\0';
+			return (1);
+		}
+		if (c == '\n')
+			return (0);
+		if (len + 1 >= cap)
+			return (0);
+		line[len++] = (char)c;
+	}
+}
+
+/*
+ * Decode RFC 9112 Transfer-Encoding: chunked body from r into out.
+ * Returns 0 on clean terminating 0-chunk + trailers, -1 on truncated or
+ * malformed framing, -2 on local fwrite failure.
+ */
+static int
+decode_chunked(struct ssl_reader *r, FILE *out)
+{
+	char line[4096];
+
+	for (;;) {
+		if (!sr_readline(r, line, sizeof(line)))
+			return (-1);
+
+		char *semi = strchr(line, ';');
+		if (semi != NULL)
+			*semi = '\0';
+		char *p = line;
+		while (*p == ' ' || *p == '\t')
+			p++;
+		size_t len = strlen(p);
+		while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t'))
+			p[--len] = '\0';
+		if (len == 0)
+			return (-1);
+		for (size_t i = 0; i < len; i++) {
+			if (!isxdigit((unsigned char)p[i]))
+				return (-1);
+		}
+
+		errno = 0;
+		char *end = NULL;
+		unsigned long long csize = strtoull(p, &end, 16);
+		if (errno != 0 || end == p || *end != '\0')
+			return (-1);
+
+		if (csize == 0) {
+			int trailers = 0;
+			for (;;) {
+				if (!sr_readline(r, line, sizeof(line)))
+					return (-1);
+				if (line[0] == '\0')
+					return (0);
+				if (++trailers > 64)
+					return (-1);
+			}
+		}
+
+		unsigned long long rem = csize;
+		char buf[16384];
+		while (rem > 0) {
+			size_t want = rem < sizeof(buf) ? (size_t)rem : sizeof(buf);
+			size_t got = sr_read(r, buf, want);
+			if (got == 0)
+				return (-1);
+			if (fwrite(buf, 1, got, out) != got)
+				return (-2);
+			rem -= got;
+		}
+
+		int c1 = sr_getc(r);
+		int c2 = sr_getc(r);
+		if (c1 != '\r' || c2 != '\n')
+			return (-1);
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -268,6 +445,7 @@ main(int argc, char **argv)
 		die(1, "SSL_CTX_new failed");
 	if (SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION) != 1)
 		die(1, "SSL_CTX_set_min_proto_version failed");
+	SSL_CTX_set_mode(ctx, SSL_MODE_AUTO_RETRY);
 
 	if (access(CA_SYSTEM, R_OK) == 0) {
 		if (SSL_CTX_set_default_verify_paths(ctx) != 1)
@@ -304,7 +482,7 @@ main(int argc, char **argv)
 
 		char req[8192];
 		int rlen = snprintf(req, sizeof(req),
-		    "GET %s HTTP/1.0\r\n"
+		    "GET %s HTTP/1.1\r\n"
 		    "Host: %s\r\n"
 		    "User-Agent: %s\r\n"
 		    "Accept: application/vnd.github+json\r\n"
@@ -323,8 +501,13 @@ main(int argc, char **argv)
 
 		size_t sent = 0;
 		while (sent < (size_t)rlen) {
+			errno = 0;
 			int w = SSL_write(ssl, req + sent, (int)((size_t)rlen - sent));
 			if (w <= 0) {
+				int se = SSL_get_error(ssl, w);
+				if (se == SSL_ERROR_WANT_READ || se == SSL_ERROR_WANT_WRITE ||
+				    (se == SSL_ERROR_SYSCALL && errno == EINTR))
+					continue;
 				SSL_free(ssl);
 				close(fd);
 				die(EX_TEMPFAIL, "TLS write failed");
@@ -336,9 +519,15 @@ main(int argc, char **argv)
 		size_t hlen = 0;
 		char *body = NULL;
 		while (hlen < MAX_HDR) {
+			errno = 0;
 			int n = SSL_read(ssl, hbuf + hlen, (int)(MAX_HDR - hlen));
-			if (n <= 0)
+			if (n <= 0) {
+				int se = SSL_get_error(ssl, n);
+				if (se == SSL_ERROR_WANT_READ || se == SSL_ERROR_WANT_WRITE ||
+				    (se == SSL_ERROR_SYSCALL && errno == EINTR))
+					continue;
 				break;
+			}
 			hlen += (size_t)n;
 			hbuf[hlen] = '\0';
 			body = strstr(hbuf, "\r\n\r\n");
@@ -351,7 +540,8 @@ main(int argc, char **argv)
 			die(EX_TEMPFAIL, "incomplete or oversized HTTP response headers");
 		}
 
-		*body = '\0';
+		/* Keep the final header's \r\n intact for hdr_val(). */
+		body[2] = '\0';
 		body += 4;
 		size_t body_len = hlen - (size_t)(body - hbuf);
 
@@ -408,14 +598,29 @@ main(int argc, char **argv)
 			return (1);
 		}
 
+		int is_chunked = 0;
+		char te[128];
+		if (hdr_val(hbuf, "Transfer-Encoding", te, sizeof(te))) {
+			if (strcasecmp(te, "chunked") != 0) {
+				SSL_shutdown(ssl);
+				SSL_free(ssl);
+				close(fd);
+				SSL_CTX_free(ctx);
+				die(1, "unsupported Transfer-Encoding");
+			}
+			is_chunked = 1;
+		}
+
 		long long expected_len = -1;
-		char cl[64];
-		if (hdr_val(hbuf, "Content-Length", cl, sizeof(cl))) {
-			char *end = NULL;
-			errno = 0;
-			long long v = strtoll(cl, &end, 10);
-			if (errno == 0 && end != cl && *end == '\0' && v >= 0)
-				expected_len = v;
+		if (!is_chunked) {
+			char cl[64];
+			if (hdr_val(hbuf, "Content-Length", cl, sizeof(cl))) {
+				char *end = NULL;
+				errno = 0;
+				long long v = strtoll(cl, &end, 10);
+				if (errno == 0 && end != cl && *end == '\0' && v >= 0)
+					expected_len = v;
+			}
 		}
 
 		FILE *out = stdout;
@@ -425,50 +630,82 @@ main(int argc, char **argv)
 				SSL_shutdown(ssl);
 				SSL_free(ssl);
 				close(fd);
+				SSL_CTX_free(ctx);
 				die(1, "cannot open output file");
 			}
 		}
 
-		size_t total = 0;
-		if (body_len > 0) {
-			if (fwrite(body, 1, body_len, out) != body_len) {
-				if (out != stdout)
-					fclose(out);
-				SSL_shutdown(ssl);
-				SSL_free(ssl);
-				close(fd);
-				die(1, "write failed");
+		struct ssl_reader sr;
+		memset(&sr, 0, sizeof(sr));
+		sr.ssl = ssl;
+		sr.init = body;
+		sr.init_len = body_len;
+
+		int body_fail_code = 0;
+		const char *body_fail_msg = NULL;
+
+		if (is_chunked) {
+			int crc = decode_chunked(&sr, out);
+			if (crc == -2) {
+				body_fail_code = 1;
+				body_fail_msg = "write failed";
+			} else if (crc != 0) {
+				body_fail_code = EX_TEMPFAIL;
+				body_fail_msg = "truncated or invalid chunked HTTP response";
 			}
-			total += body_len;
+		} else {
+			char chunk[16384];
+			size_t total = 0;
+			while (expected_len < 0 || (long long)total < expected_len) {
+				size_t want = sizeof(chunk);
+				if (expected_len >= 0) {
+					unsigned long long rem = (unsigned long long)expected_len - total;
+					if (rem < want)
+						want = (size_t)rem;
+				}
+				size_t got = sr_read(&sr, chunk, want);
+				if (got == 0)
+					break;
+				if (fwrite(chunk, 1, got, out) != got) {
+					body_fail_code = 1;
+					body_fail_msg = "write failed";
+					break;
+				}
+				total += got;
+			}
+			if (body_fail_msg == NULL) {
+				if (expected_len >= 0 && (long long)total != expected_len) {
+					body_fail_code = EX_TEMPFAIL;
+					body_fail_msg = "truncated HTTP response body";
+				} else if (expected_len < 0 && (!sr.eof || sr.err)) {
+					body_fail_code = EX_TEMPFAIL;
+					body_fail_msg = "TLS read interrupted";
+				}
+			}
 		}
 
-		char chunk[16384];
-		int n;
-		while ((n = SSL_read(ssl, chunk, sizeof(chunk))) > 0) {
-			if (fwrite(chunk, 1, (size_t)n, out) != (size_t)n) {
-				if (out != stdout)
-					fclose(out);
-				SSL_shutdown(ssl);
-				SSL_free(ssl);
-				close(fd);
-				die(1, "write failed");
-			}
-			total += (size_t)n;
+		if (body_fail_msg != NULL) {
+			if (out != stdout)
+				fclose(out);
+			SSL_shutdown(ssl);
+			SSL_free(ssl);
+			close(fd);
+			SSL_CTX_free(ctx);
+			die(body_fail_code, body_fail_msg);
 		}
-
-		int ssl_err = SSL_get_error(ssl, n);
-		int read_ok = (n == 0) || (ssl_err == SSL_ERROR_ZERO_RETURN);
 
 		if (out != stdout && fclose(out) != 0) {
 			SSL_shutdown(ssl);
 			SSL_free(ssl);
 			close(fd);
+			SSL_CTX_free(ctx);
 			die(1, "close failed");
 		}
 		if (out == stdout && fflush(stdout) != 0) {
 			SSL_shutdown(ssl);
 			SSL_free(ssl);
 			close(fd);
+			SSL_CTX_free(ctx);
 			die(1, "flush failed");
 		}
 
@@ -476,11 +713,6 @@ main(int argc, char **argv)
 		SSL_free(ssl);
 		close(fd);
 		SSL_CTX_free(ctx);
-
-		if (!read_ok && (expected_len < 0 || (long long)total != expected_len))
-			die(EX_TEMPFAIL, "TLS read interrupted");
-		if (expected_len >= 0 && (long long)total != expected_len)
-			die(EX_TEMPFAIL, "truncated HTTP response body");
 		return (0);
 	}
 
