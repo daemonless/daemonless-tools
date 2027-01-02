@@ -14,7 +14,7 @@ Commands:
   fetch        Authenticated GitHub API fetch (delegates other URLs to fetch)
   healthz      Probe HEALTHCHECK_URL
   ports-build  Build one or more FreeBSD ports on demand
-  usermod      Configure bsd PUID/PGID, VIDEO_GID, and /config ownership
+  usermod      Configure bsd PUID/PGID, GPU render-node groups, and /config ownership
 EOF
 }
 

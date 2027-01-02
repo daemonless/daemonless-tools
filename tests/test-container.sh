@@ -35,15 +35,24 @@ fi
 
 daemonless banner --plain | grep -q 'freebsd' && ok "daemonless banner --plain works" || fail "banner failed"
 
-# 3. usermod: default 1000:1000, remap to 1234:1234, VIDEO_GID=44
+# 3. usermod: default 1000:1000, remap to 1234:1234, auto-detect GPU GID, VIDEO_GID override
 mkdir -p /config
 PUID=1000 PGID=1000 daemonless usermod >/dev/null
 [ "$(id -u bsd)" = "1000" ] && [ "$(id -g bsd)" = "1000" ] && ok "usermod default 1000:1000" || fail "usermod default"
 
-PUID=1234 PGID=1234 VIDEO_GID=44 daemonless usermod >/dev/null
+fake_dev=$(mktemp -d /tmp/dev-gpu.XXXXXX)
+mkdir -p "${fake_dev}/dri" "${fake_dev}/drm"
+: > "${fake_dev}/drm/128"
+chown root:44 "${fake_dev}/drm/128"
+ln -s ../drm/128 "${fake_dev}/dri/renderD128"
+DAEMONLESS_DEV_DIR="${fake_dev}" env -u VIDEO_GID PUID=1234 PGID=1234 daemonless usermod >/dev/null
 [ "$(id -u bsd)" = "1234" ] && [ "$(id -g bsd)" = "1234" ] && ok "usermod remapped to 1234:1234" || fail "usermod remap"
-id -G bsd | tr ' ' '\n' | grep -qx '44' && ok "usermod added VIDEO_GID=44" || fail "usermod VIDEO_GID=44"
+id -G bsd | tr ' ' '\n' | grep -qx '44' && ok "usermod auto-detected renderD128 gid=44 without VIDEO_GID" || fail "usermod auto-detect gid=44"
 [ "$(stat -f '%u:%g' /config)" = "1234:1234" ] && ok "usermod chowned /config" || fail "usermod chown /config"
+rm -rf "${fake_dev}"
+
+PUID=1234 PGID=1234 VIDEO_GID=992 daemonless usermod >/dev/null
+id -G bsd | tr ' ' '\n' | grep -qx '992' && ok "usermod explicit VIDEO_GID=992 override works" || fail "usermod VIDEO_GID=992"
 
 # 4. cli --install via both daemonless cli and legacy daemonless-cli
 daemonless-cli --install jq
