@@ -1,6 +1,6 @@
 #!/bin/sh
-# daemonless usermod: PUID/PGID mapping, optional VIDEO_GID group access,
-# and /config ownership.
+# daemonless usermod: PUID/PGID mapping, automatic GPU render-node group access
+# (with optional VIDEO_GID override), and /config ownership.
 
 if [ "$(id -u)" != 0 ]; then
     echo "[usermod] Running as $(id -u):$(id -g): no remap, /config ownership is the runtime's"
@@ -9,6 +9,8 @@ fi
 
 PUID="${PUID:-1000}"
 PGID="${PGID:-1000}"
+DEV_DIR="${DAEMONLESS_DEV_DIR:-/dev}"
+GROUP_FILE="${DAEMONLESS_GROUP_FILE:-/etc/group}"
 
 echo "[usermod] Setting up user bsd with PUID=${PUID} PGID=${PGID}"
 
@@ -20,35 +22,68 @@ if [ "$(id -u bsd)" != "${PUID}" ] || [ "$(id -g bsd)" != "${PGID}" ]; then
     fi
 fi
 
-# Optional GPU render-node group access (e.g. VIDEO_GID=44 on FreeBSD)
-if [ -n "${VIDEO_GID:-}" ]; then
-    case "${VIDEO_GID}" in
-        *[!0-9]*)
-            echo "[usermod] Ignoring invalid VIDEO_GID=${VIDEO_GID}"
-            ;;
-        *)
-            if ! id -G bsd | tr ' ' '\n' | grep -qx "${VIDEO_GID}"; then
-                video_group=$(awk -F: -v gid="${VIDEO_GID}" '$3 == gid { print $1; exit }' /etc/group)
-                if [ -z "${video_group}" ]; then
-                    video_group="video${VIDEO_GID}"
-                    if ! grep -q '^render:' /etc/group; then
-                        video_group="render"
-                    fi
-                    if ! pw groupadd -n "${video_group}" -g "${VIDEO_GID}"; then
-                        echo "[usermod] Can't create group ${video_group} (gid=${VIDEO_GID}); read-only root?" >&2
-                        video_group=""
-                    fi
-                fi
-                if [ -n "${video_group}" ] && [ "${video_group}" != "bsd" ]; then
-                    if pw groupmod "${video_group}" -m bsd; then
-                        echo "[usermod] Added bsd to group ${video_group} (gid=${VIDEO_GID})"
-                    else
-                        echo "[usermod] Can't add bsd to group ${video_group} (gid=${VIDEO_GID}); read-only root?" >&2
-                    fi
-                fi
-            fi
+add_gpu_gid() {
+    gid="$1"
+    src="$2"
+    case "${gid}" in
+        ''|*[!0-9]*)
+            echo "[usermod] Ignoring invalid GPU gid=${gid} (${src})"
+            return 0
             ;;
     esac
+    if [ "${gid}" -eq 0 ]; then
+        return 0
+    fi
+    if id -G bsd | tr ' ' '\n' | grep -qx "${gid}"; then
+        return 0
+    fi
+    video_group=$(awk -F: -v g="${gid}" '$3 == g { print $1; exit }' "${GROUP_FILE}")
+    if [ -z "${video_group}" ]; then
+        video_group="video${gid}"
+        if ! grep -q '^render:' "${GROUP_FILE}"; then
+            video_group="render"
+        fi
+        if ! pw groupadd -n "${video_group}" -g "${gid}"; then
+            echo "[usermod] Can't create group ${video_group} (gid=${gid}); read-only root?" >&2
+            return 0
+        fi
+    fi
+    if [ -n "${video_group}" ] && [ "${video_group}" != "bsd" ]; then
+        if pw groupmod "${video_group}" -m bsd; then
+            echo "[usermod] Added bsd to group ${video_group} (gid=${gid}, ${src})"
+        else
+            echo "[usermod] Can't add bsd to group ${video_group} (gid=${gid}); read-only root?" >&2
+        fi
+    fi
+}
+
+# Explicit VIDEO_GID override (backwards compatible)
+if [ -n "${VIDEO_GID:-}" ]; then
+    add_gpu_gid "${VIDEO_GID}" "VIDEO_GID"
+fi
+
+# Auto-detect GPU render-node group GIDs from mounted /dev/dri/renderD*
+# (following symlinks like /dev/dri/renderD128 -> ../drm/128 on FreeBSD),
+# with fallback to /dev/drm/<128+> render nodes when mounted directly.
+found_render=0
+for node in "${DEV_DIR}/dri"/renderD*; do
+    [ -e "${node}" ] || continue
+    found_render=1
+    node_gid=$(stat -L -f %g "${node}" 2>/dev/null || stat -L -c %g "${node}" 2>/dev/null || true)
+    [ -n "${node_gid}" ] && add_gpu_gid "${node_gid}" "${node}"
+done
+if [ "${found_render}" -eq 0 ]; then
+    for node in "${DEV_DIR}/drm"/[0-9]*; do
+        [ -e "${node}" ] || continue
+        base="${node##*/}"
+        case "${base}" in
+            *[!0-9]*) continue ;;
+        esac
+        # DRM render nodes start at minor 128; skip display card nodes (0-63).
+        [ "${base}" -ge 128 ] || continue
+        node_gid=$(stat -L -f %g "${node}" 2>/dev/null || stat -L -c %g "${node}" 2>/dev/null || true)
+        [ -n "${node_gid}" ] && add_gpu_gid "${node_gid}" "${node}"
+    done
 fi
 
 echo "[usermod] User bsd configured (uid=$(id -u bsd), gid=$(id -g bsd), groups=$(id -Gn bsd))"

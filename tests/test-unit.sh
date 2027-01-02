@@ -105,6 +105,110 @@ else
     fail "fetch-api C unit tests failed"
 fi
 
+# 5c. usermod GPU render-node GID auto-detection (stubbed id/pw/stat/chown)
+um_bin="${TMP}/um_bin"
+um_dev="${TMP}/um_dev"
+um_grp="${TMP}/um_group"
+um_log="${TMP}/um_pw.log"
+mkdir -p "${um_bin}" "${um_dev}/dri" "${um_dev}/drm"
+
+cat <<'EOF' > "${um_bin}/id"
+#!/bin/sh
+case "$*" in
+    "-u") echo 0 ;;
+    "-u bsd") echo 1000 ;;
+    "-g bsd") echo 1000 ;;
+    "-G bsd") cat "${UM_GIDS_FILE}" ;;
+    "-Gn bsd") echo "bsd" ;;
+    *) /usr/bin/id "$@" ;;
+esac
+EOF
+cat <<'EOF' > "${um_bin}/pw"
+#!/bin/sh
+printf '%s\n' "$*" >> "${UM_PW_LOG}"
+case "$1" in
+    groupadd)
+        # pw groupadd -n <name> -g <gid>
+        printf '%s:*:%s:\n' "$3" "$5" >> "${DAEMONLESS_GROUP_FILE}"
+        ;;
+    groupmod)
+        # pw groupmod <name> -m bsd
+        g=$(awk -F: -v n="$2" '$1 == n { print $3; exit }' "${DAEMONLESS_GROUP_FILE}")
+        [ -n "$g" ] && printf ' %s' "$g" >> "${UM_GIDS_FILE}"
+        ;;
+esac
+EOF
+cat <<'EOF' > "${um_bin}/stat"
+#!/bin/sh
+# Return GID encoded in the target file's contents (after symlink resolution).
+target=""
+for a in "$@"; do target="$a"; done
+cat "$target"
+EOF
+cat <<'EOF' > "${um_bin}/chown"
+#!/bin/sh
+exit 0
+EOF
+chmod +x "${um_bin}/id" "${um_bin}/pw" "${um_bin}/stat" "${um_bin}/chown"
+
+# Case A: symlinked /dev/dri/renderD128 -> ../drm/128 with gid=44 (video) + duplicate renderD129
+printf 'wheel:*:0:root\nvideo:*:44:\nbsd:*:1000:\n' > "${um_grp}"
+printf '1000' > "${TMP}/um_gids"
+: > "${um_log}"
+printf '44\n' > "${um_dev}/drm/128"
+printf '44\n' > "${um_dev}/drm/129"
+ln -sf ../drm/128 "${um_dev}/dri/renderD128"
+ln -sf ../drm/129 "${um_dev}/dri/renderD129"
+out=$(PATH="${um_bin}:${PATH}" DAEMONLESS_DEV_DIR="${um_dev}" DAEMONLESS_GROUP_FILE="${um_grp}" \
+    UM_GIDS_FILE="${TMP}/um_gids" UM_PW_LOG="${um_log}" env -u VIDEO_GID "$DAEMONLESS" usermod)
+if [ "$(wc -l < "${um_log}" | tr -d ' ')" = "1" ] && grep -qx 'groupmod video -m bsd' "${um_log}"; then
+    ok "usermod auto-detects symlinked renderD128 gid=44 (video) idempotently"
+else
+    fail "usermod symlink gid=44 log=$(cat "${um_log}") out=$out"
+fi
+
+# Case B: non-existent gid=992 creates render group; gid=0 is skipped
+printf 'wheel:*:0:root\nvideo:*:44:\nbsd:*:1000:\n' > "${um_grp}"
+printf '1000' > "${TMP}/um_gids"
+: > "${um_log}"
+printf '992\n' > "${um_dev}/drm/128"
+printf '0\n' > "${um_dev}/drm/129"
+out=$(PATH="${um_bin}:${PATH}" DAEMONLESS_DEV_DIR="${um_dev}" DAEMONLESS_GROUP_FILE="${um_grp}" \
+    UM_GIDS_FILE="${TMP}/um_gids" UM_PW_LOG="${um_log}" env -u VIDEO_GID "$DAEMONLESS" usermod)
+if grep -qx 'groupadd -n render -g 992' "${um_log}" && grep -qx 'groupmod render -m bsd' "${um_log}" && ! grep -q 'wheel' "${um_log}"; then
+    ok "usermod creates render group for gid=992 and skips gid=0"
+else
+    fail "usermod gid=992/0 log=$(cat "${um_log}") out=$out"
+fi
+
+# Case C: /dev/drm fallback skips card0 (minor < 128) and detects render minor 128
+rm -f "${um_dev}/dri"/renderD* "${um_dev}/drm"/*
+printf 'wheel:*:0:root\nvideo:*:44:\nbsd:*:1000:\n' > "${um_grp}"
+printf '1000' > "${TMP}/um_gids"
+: > "${um_log}"
+printf '44\n' > "${um_dev}/drm/0"
+printf '107\n' > "${um_dev}/drm/128"
+out=$(PATH="${um_bin}:${PATH}" DAEMONLESS_DEV_DIR="${um_dev}" DAEMONLESS_GROUP_FILE="${um_grp}" \
+    UM_GIDS_FILE="${TMP}/um_gids" UM_PW_LOG="${um_log}" env -u VIDEO_GID "$DAEMONLESS" usermod)
+if grep -qx 'groupadd -n render -g 107' "${um_log}" && ! grep -q 'video -m bsd' "${um_log}"; then
+    ok "usermod /dev/drm fallback skips card0 (<128) and adds render node 128"
+else
+    fail "usermod /dev/drm fallback log=$(cat "${um_log}") out=$out"
+fi
+
+# Case D: explicit VIDEO_GID override still works when no /dev/dri nodes exist
+rm -f "${um_dev}/dri"/renderD* "${um_dev}/drm"/*
+printf 'wheel:*:0:root\nvideo:*:44:\nbsd:*:1000:\n' > "${um_grp}"
+printf '1000' > "${TMP}/um_gids"
+: > "${um_log}"
+out=$(PATH="${um_bin}:${PATH}" DAEMONLESS_DEV_DIR="${um_dev}" DAEMONLESS_GROUP_FILE="${um_grp}" \
+    UM_GIDS_FILE="${TMP}/um_gids" UM_PW_LOG="${um_log}" VIDEO_GID=44 "$DAEMONLESS" usermod)
+if grep -qx 'groupmod video -m bsd' "${um_log}"; then
+    ok "usermod explicit VIDEO_GID=44 override remains backwards compatible"
+else
+    fail "usermod VIDEO_GID override log=$(cat "${um_log}") out=$out"
+fi
+
 # 6. Live GitHub API checks (skip if offline)
 if [ "${SKIP_NETWORK:-0}" != "1" ]; then
     # Unauthenticated rate_limit -> limit 60
